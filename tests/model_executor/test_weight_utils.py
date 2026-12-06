@@ -8,6 +8,7 @@ import huggingface_hub.constants
 import pytest
 import torch
 from huggingface_hub.utils import LocalEntryNotFoundError
+from safetensors.torch import save_file
 
 import vllm.model_executor.model_loader.weight_utils as weight_utils
 from vllm.model_executor.model_loader.weight_utils import (
@@ -18,6 +19,45 @@ from vllm.model_executor.model_loader.weight_utils import (
     maybe_remap_kv_scale_name,
 )
 from vllm.platforms import current_platform
+
+
+@pytest.mark.parametrize("format", ["safetensors", "pt"])
+def test_multithread_load_bounds_shard_read_ahead(tmp_path, format):
+    requested = []
+
+    class ShardPaths(list):
+        def __iter__(self):
+            for path in super().__iter__():
+                requested.append(path)
+                yield path
+
+    paths = ShardPaths()
+    expected = {}
+    for i in range(7):
+        name = f"weight_{i}"
+        shard = {name: torch.arange(3) + i}
+        path = tmp_path / f"{i}.{format}"
+        if format == "safetensors":
+            save_file(shard, path)
+        else:
+            torch.save(shard, path)
+        paths.append(str(path))
+        expected.update(shard)
+
+    loader = (
+        weight_utils.multi_thread_safetensors_weights_iterator
+        if format == "safetensors"
+        else weight_utils.multi_thread_pt_weights_iterator
+    )
+    seen = set()
+    for name, tensor in loader(paths, use_tqdm_on_load=False, max_workers=2):
+        # Each shard contains one tensor. Count this shard as in flight
+        # until the consumer resumes the iterator.
+        assert len(requested) - len(seen) <= 2
+        assert name not in seen
+        assert torch.equal(tensor, expected[name])
+        seen.add(name)
+    assert seen == expected.keys()
 
 
 @pytest.mark.parametrize(
