@@ -15,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, suppress
+from itertools import islice
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, Any
 
@@ -1249,6 +1250,39 @@ def safetensors_weights_iterator(
                     yield name, param
 
 
+def _iter_threaded_shards(
+    paths: list[str],
+    load_shard: Callable[[str], dict[str, torch.Tensor]],
+    max_workers: int,
+    use_tqdm_on_load: bool,
+    desc: str,
+) -> Generator[dict[str, torch.Tensor], None, None]:
+    """Keep at most max_workers shards in flight, including the one being consumed."""
+    remaining = iter(paths)
+    with (
+        concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor,
+        tqdm(
+            total=len(paths),
+            desc=desc,
+            disable=not enable_tqdm(use_tqdm_on_load),
+            bar_format=_BAR_FORMAT,
+        ) as progress,
+    ):
+        pending = {
+            executor.submit(load_shard, path) for path in islice(remaining, max_workers)
+        }
+        while pending:
+            ready, pending = concurrent.futures.wait(
+                pending, return_when=concurrent.futures.FIRST_COMPLETED
+            )
+            while ready:
+                yield ready.pop().result()
+                progress.update()
+                path = next(remaining, None)
+                if path is not None:
+                    pending.add(executor.submit(load_shard, path))
+
+
 def multi_thread_safetensors_weights_iterator(
     hf_weights_files: list[str],
     use_tqdm_on_load: bool,
@@ -1257,26 +1291,17 @@ def multi_thread_safetensors_weights_iterator(
     """Multi-Thread iterate over the weights in the model safetensor files."""
 
     def _load_file(st_file: str):
-        result = load_file(st_file, device="cpu")
-        return result
+        return load_file(st_file, device="cpu")
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        # Note to use generator here so we do not store all the loaded files in memory
-        # at the same time, which can cause OOM for large models.
-        futures = (executor.submit(_load_file, st_file) for st_file in hf_weights_files)
-        futures_iter = tqdm(
-            concurrent.futures.as_completed(futures),
-            total=len(hf_weights_files),
-            desc="Multi-thread loading shards",
-            disable=not enable_tqdm(use_tqdm_on_load),
-            bar_format=_BAR_FORMAT,
-        )
-
-        for future in futures_iter:
-            state_dict = future.result()
-            del future
-            for key in list(state_dict):
-                yield key, state_dict.pop(key)
+    for state_dict in _iter_threaded_shards(
+        hf_weights_files,
+        _load_file,
+        max_workers,
+        use_tqdm_on_load,
+        "Multi-thread loading shards",
+    ):
+        for key in list(state_dict):
+            yield key, state_dict.pop(key)
 
 
 def runai_safetensors_weights_iterator(
@@ -1508,22 +1533,15 @@ def multi_thread_pt_weights_iterator(
             bin_file, map_location=pt_load_map_location, weights_only=True
         )
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [
-            executor.submit(_load_file, bin_file) for bin_file in hf_weights_files
-        ]
-        futures_iter = tqdm(
-            concurrent.futures.as_completed(futures),
-            total=len(hf_weights_files),
-            desc="Multi-thread loading pt checkpoint shards",
-            disable=not enable_tqdm(use_tqdm_on_load),
-            bar_format=_BAR_FORMAT,
-        )
-
-        for future in futures_iter:
-            state = future.result()
-            yield from state.items()
-            del state
+    for state in _iter_threaded_shards(
+        hf_weights_files,
+        _load_file,
+        max_workers,
+        use_tqdm_on_load,
+        "Multi-thread loading pt checkpoint shards",
+    ):
+        yield from state.items()
+        del state
 
 
 def default_weight_loader(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
